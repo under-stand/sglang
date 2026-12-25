@@ -161,6 +161,135 @@ def test_v32_rope_first_quant_matches_reference(batch):
     assert torch.isfinite(q_fp8.float()).all() and torch.isfinite(weights_out).all()
 
 
+def _rope_first_quant_fixture(max_pos, pos_dtype, positions_host):
+    """B=2, H=1 fixture with sentinel rows immediately before and after the cache.
+
+    Layout of ``full``: [prefix sentinel | cache rows | suffix sentinel].
+    ``cache`` is the declared ``(max_pos, 64)`` view the kernel receives.
+    """
+    dev = "cuda"
+    g = torch.Generator(device=dev).manual_seed(0)
+    batch, heads = 2, 1
+    q = torch.randn(
+        batch, heads, HEAD_DIM, dtype=torch.bfloat16, device=dev, generator=g
+    )
+    weight = torch.randn(batch, heads, dtype=torch.bfloat16, device=dev, generator=g)
+    full = torch.randn(max_pos + 2, ROPE_DIM, device=dev, generator=g)
+    cache = full[1 : 1 + max_pos]
+    assert cache.shape == (max_pos, ROPE_DIM)
+    assert cache.is_contiguous()
+    positions = torch.tensor(positions_host, device=dev, dtype=pos_dtype)
+    return q, weight, full, cache, positions
+
+
+def _set_oob_sentinels(full, max_pos, value):
+    full[0] = value
+    full[1 + max_pos] = value
+
+
+def _run_rope_first_quant(q, weight, cache, positions):
+    q_fp8, weights_out = fused_q_indexer_rope_first_quant(
+        q, weight, 1.0, cache, positions
+    )
+    torch.cuda.synchronize()
+    return q_fp8, weights_out
+
+
+# In-range positions: two launches are bitwise identical, and the result matches
+# the torch RoPE + fp8 reference within the existing dequant tolerance.
+@pytest.mark.parametrize("pos_dtype", [torch.int32, torch.int64])
+def test_v32_rope_first_quant_in_range_bit_exact(pos_dtype):
+    _skip_if_unavailable()
+    max_pos = 16
+    q, weight, _full, cache, positions = _rope_first_quant_fixture(
+        max_pos, pos_dtype, [0, max_pos - 1]
+    )
+    q_fp8, weights_out = _run_rope_first_quant(q, weight, cache, positions)
+    q_fp8_b, weights_out_b = _run_rope_first_quant(q, weight, cache, positions)
+    assert torch.equal(q_fp8.view(torch.uint8), q_fp8_b.view(torch.uint8))
+    assert torch.equal(weights_out, weights_out_b)
+
+    qf = q.float()
+    cos = cache[:, :HALF]
+    sin = cache[:, HALF:]
+    cp = cos[positions.long()][:, None, :]
+    sp = sin[positions.long()][:, None, :]
+    ref = qf.clone()
+    xr = qf[..., 0:ROPE_DIM:2]
+    xi = qf[..., 1:ROPE_DIM:2]
+    ref[..., 0:ROPE_DIM:2] = xr * cp - xi * sp
+    ref[..., 1:ROPE_DIM:2] = xr * sp + xi * cp
+    scale = torch.clamp(ref.abs().amax(dim=-1, keepdim=True), min=1e-4) / FP8_MAX
+    w_ref = weight.float() * 1.0 * scale.squeeze(-1)
+    torch.testing.assert_close(weights_out.squeeze(-1), w_ref, atol=1e-3, rtol=1e-3)
+    assert _fp8_dequant_ok(q_fp8, ref, scale), (
+        "in-range fp8 dequant error out of tolerance"
+    )
+
+
+# Out-of-range positions must not read sentinel rows packed immediately before
+# or after the declared cos_sin_cache. Changing those sentinels must leave the
+# output unchanged, and the result must match clamping into the cache.
+@pytest.mark.parametrize("pos_dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize(
+    "oob_pos,clamp_pos",
+    [
+        (16, 15),  # == cache.size(0)
+        (-1, 0),
+        (-7, 0),
+    ],
+)
+def test_v32_rope_first_quant_oob_position_does_not_read_past_cache(
+    pos_dtype, oob_pos, clamp_pos
+):
+    _skip_if_unavailable()
+    max_pos = 16
+    q, weight, full, cache, oob_positions = _rope_first_quant_fixture(
+        max_pos, pos_dtype, [0, oob_pos]
+    )
+    clamp_positions = torch.tensor([0, clamp_pos], device="cuda", dtype=pos_dtype)
+
+    _set_oob_sentinels(full, max_pos, 0)
+    oob_fp8_0, oob_w_0 = _run_rope_first_quant(q, weight, cache, oob_positions)
+    _set_oob_sentinels(full, max_pos, 1)
+    oob_fp8_1, oob_w_1 = _run_rope_first_quant(q, weight, cache, oob_positions)
+    assert torch.equal(oob_fp8_0.view(torch.uint8), oob_fp8_1.view(torch.uint8))
+    assert torch.equal(oob_w_0, oob_w_1)
+
+    clamp_fp8, clamp_w = _run_rope_first_quant(q, weight, cache, clamp_positions)
+    assert torch.equal(oob_fp8_0.view(torch.uint8), clamp_fp8.view(torch.uint8))
+    assert torch.equal(oob_w_0, clamp_w)
+
+
+# An int64 id that does not fit in int32 must clamp to the last cache row
+# instead of wrapping to a valid in-range index. 2**32 truncates to 0 as int32,
+# so a truncating kernel would silently RoPE with row 0.
+def test_v32_rope_first_quant_int64_position_does_not_wrap_int32():
+    _skip_if_unavailable()
+    max_pos = 16
+    wrap_pos = 1 << 32
+    q, weight, full, cache, oob_positions = _rope_first_quant_fixture(
+        max_pos, torch.int64, [0, wrap_pos]
+    )
+    last_positions = torch.tensor([0, max_pos - 1], device="cuda", dtype=torch.int64)
+    zero_positions = torch.tensor([0, 0], device="cuda", dtype=torch.int64)
+    assert not torch.equal(cache[0], cache[max_pos - 1])
+
+    _set_oob_sentinels(full, max_pos, 0)
+    oob_fp8_0, oob_w_0 = _run_rope_first_quant(q, weight, cache, oob_positions)
+    _set_oob_sentinels(full, max_pos, 1)
+    oob_fp8_1, oob_w_1 = _run_rope_first_quant(q, weight, cache, oob_positions)
+    assert torch.equal(oob_fp8_0.view(torch.uint8), oob_fp8_1.view(torch.uint8))
+    assert torch.equal(oob_w_0, oob_w_1)
+
+    last_fp8, last_w = _run_rope_first_quant(q, weight, cache, last_positions)
+    zero_fp8, zero_w = _run_rope_first_quant(q, weight, cache, zero_positions)
+    assert torch.equal(oob_fp8_0.view(torch.uint8), last_fp8.view(torch.uint8))
+    assert torch.equal(oob_w_0, last_w)
+    assert not torch.equal(oob_fp8_0.view(torch.uint8), zero_fp8.view(torch.uint8))
+    assert not torch.equal(oob_w_0, zero_w)
+
+
 # ----------------------------------------------------------------------------
 # Strided weight (the non-contiguous wk slice) matches contiguous (V4 path).
 # ----------------------------------------------------------------------------

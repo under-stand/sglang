@@ -721,6 +721,7 @@ struct FusedQIndexerRopeHadamardQuantParams {
   int64_t weight_stride_batch;
   uint32_t batch_size;
   uint32_t num_heads;
+  int64_t max_position;  // rope_cache.size(0); positions are clamped into [0, max_position)
 };
 
 // kNeoxStyle pairs dim d with d + 32 instead of adjacent dims (leading-dim rope only).
@@ -759,7 +760,11 @@ Q_KERNEL void fused_q_indexer_rope_hadamard_quant(const __grid_constant__ FusedQ
 
   const uint32_t batch_id = work_id / params.num_heads;
   const auto input_ptr = static_cast<const DType*>(params.q_input) + work_id * kHeadDim;
-  const auto position = static_cast<int32_t>(static_cast<const PosT*>(params.positions)[batch_id]);
+  // Keep the id in int64 so an int64 position cannot wrap through int32 before
+  // the bounds check. Clamp on device: a host min/max would sync and is illegal
+  // under CUDA graph capture. Same convention as the gfx950 QK indexer kernel.
+  auto position = static_cast<int64_t>(static_cast<const PosT*>(params.positions)[batch_id]);
+  position = position < 0 ? 0 : (position >= params.max_position ? params.max_position - 1 : position);
   const auto rope_cache = params.rope_cache + position * kRopeDim;
 
   // Lane 0 prefetches the weight scalar for this (token, head) work item.
@@ -936,6 +941,8 @@ struct FusedQIndexerRopeHadamardQuantKernel {
         q_fp8.stride(0) == expected_batch_stride,
         "q_fp8 must be contiguous (B, H, kHeadDim); got stride[0]=",
         q_fp8.stride(0));
+    const int64_t max_position = rope_cache.size(0);
+    RuntimeCheck(max_position > 0, "rope_cache must contain at least one position row");
 
     const auto params = FusedQIndexerRopeHadamardQuantParams{
         .q_input = q_input.data_ptr(),
@@ -948,6 +955,7 @@ struct FusedQIndexerRopeHadamardQuantKernel {
         .weight_stride_batch = weight.stride(0),
         .batch_size = batch_size,
         .num_heads = num_heads,
+        .max_position = max_position,
     };
     const auto total_works = batch_size * num_heads;
     const auto num_blocks = div_ceil(total_works, kFusedQNumWarps);
