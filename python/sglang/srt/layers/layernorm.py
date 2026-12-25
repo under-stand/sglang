@@ -548,7 +548,23 @@ class RMSNorm(BaseFusedOp):
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         if quant_linear is None:
             quant_linear = self._quant_linear
+        # Fused CUDA kernels keep the residual in x.dtype and ignore
+        # fp32_residual / override_orig_dtype. Fall back like forward_mlu.
+        fused_unsupported = (
+            self.fp32_residual
+            or self.override_orig_dtype is not None
+            or (residual is not None and residual.dtype != x.dtype)
+            or (
+                residual is not None
+                and post_residual_addition is not None
+                and post_residual_addition.dtype != x.dtype
+            )
+        )
         if x.numel() == 0:
+            if fused_unsupported:
+                return self.forward_native(
+                    x, residual, post_residual_addition, quant_linear
+                )
             if residual is not None:
                 if post_residual_addition is not None:
                     residual = residual + post_residual_addition
@@ -581,6 +597,10 @@ class RMSNorm(BaseFusedOp):
             if needs_reshape:
                 out = out.reshape(original_shape)
             return out
+        if fused_unsupported:
+            return self.forward_native(
+                x, residual, post_residual_addition, quant_linear
+            )
         # Fuse the downstream FP8 static per-tensor activation quant into the
         # norm when supported. Placed after the empty / variance-override /
         # batch-invariant guards above (all incompatible with the fused kernel)

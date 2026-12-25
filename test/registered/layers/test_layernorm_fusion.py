@@ -248,5 +248,82 @@ class TestRMSNormFp8QuantFusion(CustomTestCase):
             ln_mod._fp8_static_input_scale = orig_static_scale
 
 
+class TestRMSNormCudaFp32Residual(CustomTestCase):
+    """CUDA RMSNorm must honor fp32 residual, override dtype, and mixed residual dtypes."""
+
+    HIDDEN = 128
+    TOKENS = 4
+
+    @classmethod
+    def setUpClass(cls):
+        if not torch.cuda.is_available():
+            raise unittest.SkipTest("CUDA is not available")
+
+    def _norm(self, **kwargs):
+        layer = RMSNorm(self.HIDDEN, eps=1e-6, **kwargs).to(
+            device="cuda", dtype=torch.bfloat16
+        )
+        layer.weight.data.normal_(mean=1.0, std=0.1)
+        return layer
+
+    def _inputs(self, residual_dtype):
+        torch.manual_seed(0)
+        x = torch.randn(self.TOKENS, self.HIDDEN, device="cuda", dtype=torch.bfloat16)
+        residual = torch.randn(
+            self.TOKENS, self.HIDDEN, device="cuda", dtype=residual_dtype
+        )
+        return x, residual
+
+    def _assert_matches_native(self, layer, x, residual, *, exact):
+        with torch.inference_mode():
+            expected = layer.forward_native(x.clone(), residual.clone())
+            actual = layer.forward_cuda(x.clone(), residual.clone())
+        self.assertEqual(actual[0].dtype, expected[0].dtype)
+        self.assertEqual(actual[1].dtype, expected[1].dtype)
+        if exact:
+            torch.testing.assert_close(actual[0], expected[0], atol=0, rtol=0)
+            torch.testing.assert_close(actual[1], expected[1], atol=0, rtol=0)
+        else:
+            torch.testing.assert_close(actual[0], expected[0], atol=1e-2, rtol=1.5e-2)
+            torch.testing.assert_close(actual[1], expected[1], atol=1e-2, rtol=1e-2)
+
+    def test_fp32_residual_mixed_and_same_input_dtype(self):
+        """fp32_residual=True must keep an fp32 residual for bf16 and fp32 inputs."""
+        layer = self._norm(fp32_residual=True)
+        for residual_dtype in (torch.float32, torch.bfloat16):
+            with self.subTest(residual_dtype=residual_dtype):
+                x, residual = self._inputs(residual_dtype)
+                self._assert_matches_native(layer, x, residual, exact=True)
+                with torch.inference_mode():
+                    _, residual_out = layer.forward_cuda(x.clone(), residual.clone())
+                self.assertEqual(residual_out.dtype, torch.float32)
+
+    def test_override_orig_dtype_and_mismatched_residual(self):
+        """override_orig_dtype and residual.dtype != x.dtype must follow forward_native."""
+        x, residual_fp32 = self._inputs(torch.float32)
+        override = self._norm(override_orig_dtype=torch.float32)
+        self._assert_matches_native(override, x, residual_fp32, exact=True)
+        with torch.inference_mode():
+            out, residual_out = override.forward_cuda(x.clone(), residual_fp32.clone())
+        self.assertEqual(out.dtype, torch.float32)
+        self.assertEqual(residual_out.dtype, torch.float32)
+
+        default = self._norm()
+        self._assert_matches_native(default, x, residual_fp32, exact=True)
+        with torch.inference_mode():
+            _, residual_out = default.forward_cuda(x.clone(), residual_fp32.clone())
+        self.assertEqual(residual_out.dtype, torch.bfloat16)
+
+    def test_default_same_dtype_path_unchanged(self):
+        """Default fp32_residual=False same-dtype residual still matches native."""
+        layer = self._norm()
+        x, residual = self._inputs(torch.bfloat16)
+        self._assert_matches_native(layer, x, residual, exact=False)
+        with torch.inference_mode():
+            out, residual_out = layer.forward_cuda(x.clone(), residual.clone())
+        self.assertEqual(out.dtype, torch.bfloat16)
+        self.assertEqual(residual_out.dtype, torch.bfloat16)
+
+
 if __name__ == "__main__":
     unittest.main()
