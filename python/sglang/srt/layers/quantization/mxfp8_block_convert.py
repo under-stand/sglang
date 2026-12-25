@@ -23,8 +23,13 @@ MXFP8_BLOCK_SIZE = 32
 
 
 def _ue8m0_to_fp32(scale_u8: torch.Tensor) -> torch.Tensor:
-    """UE8M0 uint8 (biased exponent, bias 127) -> fp32 multiplier 2^(v-127)."""
-    return (scale_u8.to(torch.int32) << 23).view(torch.float32)
+    """UE8M0 scale bytes -> fp32 multiplier per OCP MX v1.0.
+
+    Code 0 is 2^-127, codes 1..254 are 2^(v-127), and code 255 is NaN.
+    """
+    if scale_u8.dtype != torch.float8_e8m0fnu:
+        scale_u8 = scale_u8.contiguous().view(torch.float8_e8m0fnu)
+    return scale_u8.to(torch.float32)
 
 
 def dequant_mxfp8_2d_to_bf16(
