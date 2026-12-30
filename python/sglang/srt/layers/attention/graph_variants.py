@@ -110,6 +110,10 @@ class Dsv41CandidateGraphVariants:
     def select(self, forward_batch: ForwardBatch) -> str:
         dp_max_seq_len = getattr(forward_batch, "dp_decode_graph_max_seq_len", None)
         forward_mode = getattr(forward_batch, "forward_mode", None)
+        lengths = getattr(forward_batch, "seq_lens_cpu", None)
+        local_max_seq_len = None
+        if lengths is not None and lengths.device.type == "cpu" and lengths.numel() > 0:
+            local_max_seq_len = int(lengths.max())
         if (
             dp_max_seq_len is not None
             and forward_mode is not None
@@ -120,19 +124,21 @@ class Dsv41CandidateGraphVariants:
             # selects from the longest sequence the MLP sync agreed on. An idle
             # rank has no lengths (or all-ones dummy verify lengths) and would
             # otherwise pick a different variant from its busy peers.
-            return self.select_for_max_seq_len(int(dp_max_seq_len))
-        lengths = getattr(forward_batch, "seq_lens_cpu", None)
-        max_seq_len = None
-        if lengths is not None and lengths.device.type == "cpu" and lengths.numel() > 0:
-            max_seq_len = int(lengths.max())
-        if max_seq_len is None and self.verify_extra_tokens:
-            # Includes acceptance still in flight, without a GPU-to-CPU copy.
-            max_seq_len = getattr(
-                getattr(forward_batch, "spec_info", None),
-                "candidate_max_seq_len_upper_bound",
-                None,
-            )
-        return self.select_for_max_seq_len(max_seq_len)
+            label = self.select_for_max_seq_len(int(dp_max_seq_len))
+        else:
+            max_seq_len = local_max_seq_len
+            if max_seq_len is None and self.verify_extra_tokens:
+                # Includes acceptance still in flight, without a GPU-to-CPU copy.
+                max_seq_len = getattr(
+                    getattr(forward_batch, "spec_info", None),
+                    "candidate_max_seq_len_upper_bound",
+                    None,
+                )
+            label = self.select_for_max_seq_len(max_seq_len)
+        _log_dsv41_candidate_graph_select(
+            forward_mode, local_max_seq_len, dp_max_seq_len, label
+        )
+        return label
 
     def select_for_max_seq_len(self, max_seq_len: Optional[int]) -> str:
         """The variant for a batch whose longest request (before this step's verify
@@ -143,6 +149,31 @@ class Dsv41CandidateGraphVariants:
                 if max_seq_len <= limit:
                     return variant
         return DSV41_CANDIDATE_FILTERED
+
+
+def _log_dsv41_candidate_graph_select(
+    forward_mode, local_max_seq_len, dp_max_seq_len, label: str
+) -> None:
+    from sglang.srt.environ import envs
+
+    if not envs.SGLANG_LOG_DECODE_GRAPH_KEY.get():
+        return
+    attn_dp_rank = None
+    try:
+        from sglang.srt.runtime_context import get_parallel
+
+        attn_dp_rank = get_parallel().attn_dp_rank
+    except Exception:
+        pass
+    logger.info(
+        "DSV4.1 candidate graph select: attn_dp_rank=%s forward_mode=%s "
+        "local_max_seq_len=%s dp_decode_graph_max_seq_len=%s label=%s",
+        attn_dp_rank,
+        getattr(forward_mode, "name", forward_mode),
+        local_max_seq_len,
+        dp_max_seq_len,
+        label,
+    )
 
 
 def create_dsv41_candidate_graph_variants(
